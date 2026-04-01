@@ -15,10 +15,21 @@ def extract(engine):
         engine: SQLAlchemy engine connected to the amman_market database
 
     Returns:
-        dict: {"customers": df, "products": df, "orders": df, "order_items": df}
+        dict: {"customers": df, "products": df, "orders": df, "order_items": df} 
+                        (data frame )
     """
-    # TODO: Implement extraction
-    pass
+    customers = pd.read_sql("SELECT * FROM customers",engine)
+    products = pd.read_sql("SELECT * FROM products",engine)
+    orders = pd.read_sql("SELECT * FROM orders",engine)
+    orders_items = pd.read_sql("SELECT * FROM order_items",engine)
+
+
+    return{
+            "customers":customers,
+            "products":products,
+            "orders":orders,
+            "order_items":orders_items
+        }
 
 
 def transform(data_dict):
@@ -40,9 +51,47 @@ def transform(data_dict):
             customer_id, customer_name, city, total_orders,
             total_revenue, avg_order_value, top_category
     """
-    # TODO: Implement transformation
-    pass
+    customers = data_dict["customers"]
+    products = data_dict["products"]
+    orders = data_dict["orders"]
+    order_items = data_dict["order_items"]
 
+    # join orders + order_items
+    df = orders.merge(order_items, on='order_id')
+    # join with products
+    df = df.merge(products, on='product_id')
+    # join with customers
+    df = df.merge(customers, on='customer_id')
+    # filter cancelled orders
+    df = df[df['status'] != 'cancelled']
+    # filter suspicious quantities
+    df = df[df["quantity"] <= 100]
+    # compute line_total
+    df["line_total"] = df['quantity'] * df["unit_price"]
+
+    # aggregate metrics per customer
+    total_orders = df.groupby('customer_id')['order_id'].nunique().rename("total_orders")
+    total_revenue = df.groupby('customer_id')['line_total'].sum().rename("total_revenue")
+
+    # top category per customer
+    category_rev = df.groupby(["customer_id", "category"])["line_total"].sum().reset_index()
+    top_category = (
+        category_rev.sort_values(["customer_id", "line_total"], ascending=[True, False])
+        .drop_duplicates("customer_id")
+        .set_index("customer_id")["category"]
+        .rename("top_category")
+    )
+
+    # combine all into summary
+    summary = customers[["customer_id", "customer_name", "city"]].copy()
+    summary = summary.merge(total_orders, on="customer_id")
+    summary = summary.merge(total_revenue, on="customer_id")
+    summary = summary.merge(top_category, on="customer_id")
+
+    # compute average order value
+    summary["avg_order_value"] = summary["total_revenue"] / summary["total_orders"]
+
+    return summary
 
 def validate(df):
     """Run data quality checks on the transformed DataFrame.
@@ -62,8 +111,22 @@ def validate(df):
     Raises:
         ValueError: if any critical check fails
     """
-    # TODO: Implement validation
-    pass
+    
+    checks = {}
+
+    checks["no_null_ids"] = df["customer_id"].notnull().all()
+    checks["no_null_names"] = df["customer_name"].notnull().all()
+    checks["revenue_positive"] = (df["total_revenue"] > 0).all()
+    checks["no_duplicates"] = not df["customer_id"].duplicated().any()
+    checks["orders_positive"] = (df["total_orders"] > 0).all()
+
+    for k, v in checks.items():
+        print(f"{k}: {'PASS' if v else 'FAIL'}")
+
+    if not all(checks.values()):
+        raise ValueError("Validation failed!")
+
+    return checks
 
 
 def load(df, engine, csv_path):
@@ -74,19 +137,38 @@ def load(df, engine, csv_path):
         engine: SQLAlchemy engine
         csv_path: path for CSV output
     """
-    # TODO: Implement loading
-    pass
+    df.to_sql("customer_analytics", engine, if_exists="replace", index=False)
+
+    os.makedirs(os.path.dirname(csv_path), exist_ok=True)
+    df.to_csv(csv_path, index=False)
+
+    print(f"Loaded {len(df)} rows")
 
 
 def main():
     """Orchestrate the ETL pipeline: extract -> transform -> validate -> load."""
-    # TODO: Implement main orchestration
-    # 1. Create engine from DATABASE_URL env var (or default)
-    # 2. Extract
-    # 3. Transform
-    # 4. Validate
-    # 5. Load to customer_summary table and output/customer_analytics.csv
-    pass
+    DATABASE_URL = os.getenv(
+        "DATABASE_URL",
+        "postgresql+psycopg://postgres:postgres@localhost:5432/amman_market"
+    )
+
+    engine = create_engine(DATABASE_URL)
+
+    print("Extracting...")
+    data = extract(engine)
+    print("Extract done")
+
+    print("Transforming...")
+    df = transform(data)
+    print(f"Transform done: {len(df)} rows")
+
+    print("Validating...")
+    validate(df)
+
+    print("Loading...")
+    load(df, engine, "output/customer_analytics.csv")
+
+    print("ETL completed successfully ..............")
 
 
 if __name__ == "__main__":
